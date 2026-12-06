@@ -15,7 +15,18 @@
 #include <cerrno>
 #include <cstring>
 
+#include "protocol.h"
+
 namespace schat {
+
+static bool setBlocking(int fd, bool blocking) {
+  int fl = ::fcntl(fd, F_GETFL, 0);
+  if (fl < 0) return false;
+  fl = blocking ? (fl & ~O_NONBLOCK) : (fl | O_NONBLOCK);
+  return ::fcntl(fd, F_SETFL, fl) == 0;
+}
+
+bool setNonBlocking(int fd) { return setBlocking(fd, false); }
 
 int tcpListen(uint16_t port, const std::string& bindAddr, std::string& err) {
   int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -35,50 +46,61 @@ int tcpListen(uint16_t port, const std::string& bindAddr, std::string& err) {
   return fd;
 }
 
-int tcpConnect(const std::string& host, uint16_t port, std::string& err) {
+int tcpConnect(const std::string& host, uint16_t port, int timeoutMs, std::string& err) {
   addrinfo hints{}, *res = nullptr;
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
   int rc = ::getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res);
   if (rc != 0) { err = gai_strerror(rc); return -1; }
   int fd = -1;
-  for (addrinfo* p = res; p; p = p->ai_next) {
-    fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-    if (fd < 0) continue;
-    if (::connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
-    err = std::strerror(errno);
-    ::close(fd);
-    fd = -1;
+  for (addrinfo* p = res; p && fd < 0; p = p->ai_next) {
+    int s = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+    if (s < 0) { err = std::strerror(errno); continue; }
+    setBlocking(s, false);
+    int r = ::connect(s, p->ai_addr, p->ai_addrlen);
+    if (r < 0 && errno == EINPROGRESS) {
+      pollfd pf{s, POLLOUT, 0};
+      int64_t deadline = nowMs() + timeoutMs;
+      do {
+        r = ::poll(&pf, 1, static_cast<int>(std::max<int64_t>(0, deadline - nowMs())));
+      } while (r < 0 && errno == EINTR);
+      int soErr = 0;
+      socklen_t len = sizeof soErr;
+      if (r == 0) { err = "connection timed out"; ::close(s); continue; }
+      if (r < 0 || ::getsockopt(s, SOL_SOCKET, SO_ERROR, &soErr, &len) < 0 || soErr) {
+        err = std::strerror(soErr ? soErr : errno); ::close(s); continue;
+      }
+    } else if (r < 0) {
+      err = std::strerror(errno); ::close(s); continue;
+    }
+    setBlocking(s, true);
+    int one = 1;
+    ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    fd = s;
   }
   ::freeaddrinfo(res);
-  if (fd >= 0) {
-    int one = 1;
-    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-  }
   return fd;
 }
 
-int udpSocket(uint16_t bindPort, bool broadcast, std::string& err) {
+int udpSocket(uint16_t bindPort, bool broadcast, const std::string& bindAddr, std::string& err) {
   int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) { err = std::strerror(errno); return -1; }
   int one = 1;
   ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   if (broadcast) ::setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
-  if (bindPort) {
+  if (bindPort || !bindAddr.empty()) {
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons(bindPort);
-    a.sin_addr.s_addr = INADDR_ANY;
+    if (bindAddr.empty()) a.sin_addr.s_addr = INADDR_ANY;
+    else if (inet_pton(AF_INET, bindAddr.c_str(), &a.sin_addr) != 1) {
+      err = "invalid address " + bindAddr; ::close(fd); return -1;
+    }
     if (::bind(fd, (sockaddr*)&a, sizeof a) < 0) {
       err = std::strerror(errno); ::close(fd); return -1;
     }
   }
   return fd;
-}
-
-bool setNonBlocking(int fd) {
-  int fl = ::fcntl(fd, F_GETFL, 0);
-  return fl >= 0 && ::fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0;
 }
 
 bool sendAll(int fd, const std::string& data) {
@@ -141,6 +163,11 @@ std::vector<std::string> broadcastAddresses() {
   std::sort(out.begin(), out.end());
   out.erase(std::unique(out.begin(), out.end()), out.end());
   return out;
+}
+
+bool isLoopbackAddress(const std::string& ipv4) {
+  in_addr a{};
+  return inet_pton(AF_INET, ipv4.c_str(), &a) == 1 && (ntohl(a.s_addr) >> 24) == 127;
 }
 
 bool splitHostPort(const std::string& in, std::string& host, uint16_t& port) {

@@ -5,6 +5,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -17,7 +19,7 @@ namespace schat {
 std::vector<ServerInfo> discoverServers(uint16_t discoveryPort, int timeoutMs) {
   std::vector<ServerInfo> found;
   std::string err;
-  int fd = udpSocket(0, true, err);
+  int fd = udpSocket(0, true, "", err);
   if (fd < 0) {
     std::fprintf(stderr, "discovery: %s\n", err.c_str());
     return found;
@@ -35,38 +37,55 @@ std::vector<ServerInfo> discoverServers(uint16_t discoveryPort, int timeoutMs) {
     int left = static_cast<int>(deadline - nowMs());
     if (left <= 0) break;
     pollfd p{fd, POLLIN, 0};
-    if (::poll(&p, 1, left) <= 0) break;
+    int n = ::poll(&p, 1, left);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
     char buf[2048];
     sockaddr_in from{};
     socklen_t fl = sizeof from;
-    ssize_t n = ::recvfrom(fd, buf, sizeof buf - 1, 0, (sockaddr*)&from, &fl);
-    if (n <= 0) continue;
-    std::string line(buf, static_cast<size_t>(n));
+    ssize_t k = ::recvfrom(fd, buf, sizeof buf, 0, (sockaddr*)&from, &fl);
+    if (k <= 0) continue;
+    std::string line(buf, static_cast<size_t>(k));
     while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
     auto f = decode(line);
     if (f.size() < 7 || f[0] != "SCHAT_HERE") continue;
+    char* end = nullptr;
+    long port = std::strtol(f[3].c_str(), &end, 10);
+    if (f[3].empty() || *end || port < 1 || port > 65535) continue;
+
     ServerInfo s;
     char ip[INET_ADDRSTRLEN];
     inet_ntop(AF_INET, &from.sin_addr, ip, sizeof ip);
     s.host = ip;
-    s.name = f[2];
-    s.port = static_cast<uint16_t>(std::atoi(f[3].c_str()));
-    s.users = std::atoi(f[4].c_str());
+    in_addr advertised{};
+    if (f.size() > 8 && inet_pton(AF_INET, f[8].c_str(), &advertised) == 1) s.host = f[8];
+    s.port = static_cast<uint16_t>(port);
+    s.name = truncateUtf8(sanitizeText(f[2]), 40);
+    if (s.name.empty()) s.name = "(unnamed)";
+    s.users = std::max(0, std::atoi(f[4].c_str()));
     s.needsPassword = f[5] == "1";
-    s.version = f[6];
+    s.version = truncateUtf8(sanitizeText(f[6]), 16);
+    s.id = f.size() > 7 ? truncateUtf8(sanitizeText(f[7]), 32) : "";
+
     bool dup = false;
     for (auto& o : found) {
-      // Same server answering via several interfaces: prefer the non-loopback address.
-      if (o.name == s.name && o.port == s.port &&
-          (o.host == s.host || o.host == "127.0.0.1" || s.host == "127.0.0.1")) {
-        if (o.host == "127.0.0.1") o.host = s.host;
-        dup = true;
-      }
+      bool same = !s.id.empty() ? o.id == s.id
+                                : o.id.empty() && o.name == s.name && o.port == s.port &&
+                                      (o.host == s.host || o.host == "127.0.0.1" || s.host == "127.0.0.1");
+      if (!same) continue;
+      if (o.host == "127.0.0.1" && s.host != "127.0.0.1") o.host = s.host;  // prefer a LAN address
+      dup = true;
+      break;
     }
     if (!dup) found.push_back(s);
   }
   ::close(fd);
   return found;
+}
+
+static std::string pad(const std::string& s, size_t width) {
+  size_t w = displayWidth(s);
+  return w >= width ? s + " " : s + std::string(width - w, ' ');
 }
 
 void printServers(const std::vector<ServerInfo>& servers, bool color) {
@@ -76,12 +95,14 @@ void printServers(const std::vector<ServerInfo>& servers, bool color) {
     std::printf("No schat servers found on the local network.\n");
     return;
   }
-  std::printf("%s  #  %-22s %-21s %-6s %-8s %s%s\n", b, "NAME", "ADDRESS", "USERS", "PASSWORD", "VERSION", r);
+  std::printf("%s  #  %s%s%s%sVERSION%s\n", b, pad("NAME", 23).c_str(), pad("ADDRESS", 22).c_str(),
+              pad("USERS", 7).c_str(), pad("PASSWORD", 9).c_str(), r);
   int i = 1;
   for (const auto& s : servers) {
     std::string addr = s.host + ":" + std::to_string(s.port);
-    std::printf("%3d  %-22s %-21s %-6d %-8s %s\n", i++, s.name.c_str(), addr.c_str(), s.users,
-                s.needsPassword ? "yes" : "no", s.version.c_str());
+    std::printf("%3d  %s%s%s%s%s\n", i++, pad(s.name, 23).c_str(), pad(addr, 22).c_str(),
+                pad(std::to_string(s.users), 7).c_str(), pad(s.needsPassword ? "yes" : "no", 9).c_str(),
+                s.version.c_str());
   }
 }
 
